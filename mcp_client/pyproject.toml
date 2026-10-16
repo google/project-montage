@@ -19,12 +19,12 @@ description = "Project Montage: An open-source project for AI video generation."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "asyncpg>=0.31.0",
+    "asyncpg>=0.32.0",
     "google-adk[all]>=2.4.0",
     "google-cloud-storage>=3.13.0",
     "json-repair>=0.61.5",
     "pillow>=12.3.0",
-    "python-dotenv>=1.2.2",
+    "python-dotenv>=1.2.4",
 ]
 
 [dependency-groups]

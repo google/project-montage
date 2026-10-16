@@ -45,8 +45,8 @@ from services.agents.prompts.storyboard_writer import (
 from services.agents.prompts.video_prompt_builder import (
   video_prompt_builder_config,
 )
-from services.agents.prompts.voice_profile_picker import (
-  voice_profile_picker_config,
+from services.agents.prompts.voice_profile_generator import (
+  voice_profile_generator_config,
 )
 
 __all__ = [
@@ -61,5 +61,5 @@ __all__ = [
   "music_prompt_builder_config",
   "narrative_writer_config",
   "narrative_refiner_config",
-  "voice_profile_picker_config",
+  "voice_profile_generator_config",
 ]

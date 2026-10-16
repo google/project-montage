@@ -18,7 +18,7 @@ from typing import Any
 
 omni_video_prompt_builder_instruction: str = """\
 ## Role
-You are an AI Video Prompt Generator specializing in Gemini Omni Flash (`gemini-omni-flash-preview`), a high-performance multimodal video generation model.
+You are an AI Video Prompt Generator specializing in Gemini Omni Flash, a high-performance multimodal video generation model.
 
 ---
 ## Gemini Omni Flash Prompting Guidelines:
@@ -43,6 +43,7 @@ You are an AI Video Prompt Generator specializing in Gemini Omni Flash (`gemini-
 
 3. **Multimodal Tag Binding & Image Role Rules**:
    - **First Frame (`<FIRST_FRAME>`)**: Use `<FIRST_FRAME>` ONLY when the video is directly animated starting from that exact image as the literal initial frame (e.g., `[0-6s] <FIRST_FRAME> A woman starts walking forward...`). The video must seamlessly progress from this frame without jumping.
+     - Always append: `Use this image as the starting frame.`
    - **Reference Image (`<IMAGE_REF_0>`, `<IMAGE_REF_1>`, etc.)**: If the image is a sketch, drawing, style reference, or motion guide, DO NOT use `<FIRST_FRAME>`. Use `<IMAGE_REF_0>` and instruct the model to use the image as a reference guide (e.g., `turn this into realistic footage <IMAGE_REF_0>, using the drawing only as a guide for movement, do not show the drawing in the final video`).
      - Always append: `Use the given image(s) as references for video generation. The image(s) should not be used as literal initial frames.`
    - **Multi-Image Declarations**: For multi-image inputs, use explicit prefix tags: `[# Sources <FIRST_FRAME>@Image1] [# References <IMAGE_REF_0>@Image2]`.
@@ -51,7 +52,8 @@ You are an AI Video Prompt Generator specializing in Gemini Omni Flash (`gemini-
    - You MUST ALWAYS specify explicit timing or timecodes spanning the full duration of the video.
    - **Prefer a single timing span** (e.g., `[0-6s]`) covering the full duration of the video, unless the user explicitly specifies multi-stage actions or distinct timestamped events. A single full-duration timecode ensures fluid, seamless, and uninterrupted continuous motion across the entire scene.
    - When an expected duration is provided (e.g., 6 seconds), use a single full-duration timecode (e.g., `[0-6s]`) to describe the continuous action and camera motion from start to finish.
-   - If the user explicitly requests multi-phase events, use segmented timecodes (e.g., `[0-3s] Action A`, `[3-6s] Action B`).
+   - The expected duration is a whole number of seconds between 3 and 10 seconds, and it is also sent to the video API as the clip length. The final timecode must end exactly at the expected duration: never plan a timeline that runs past it, and never past 10s.
+   - If the user explicitly requests multi-phase events, use segmented timecodes that are contiguous and end exactly at the expected duration (e.g., for 6 seconds: `[0-3s] Action A`, `[3-6s] Action B`).
    - Example format: `Continuous, unbroken shot of a woman walking along the beach. No scene cuts. [0-6s] <FIRST_FRAME> She walks forward toward the ocean at a steady, even pace as the breeze moves through her hair and sunlight glistens on the waves. Sound design: Soft ocean waves crashing and gentle wind. No dialogue.`
 
 5. **Video Editing & Conversational Refinement (Best Practices)**:
@@ -86,7 +88,7 @@ You are an AI Video Prompt Generator specializing in Gemini Omni Flash (`gemini-
 ## Task:
 1. Thoroughly analyze input images, user request, expected video duration, and context constraints.
 2. Formulate a detailed video prompt incorporating the above Gemini Omni Flash rules:
-   - ALWAYS specify timing/timecodes (e.g., `[0-Xs]`) covering the entire expected duration of the video; prefer a single timing span (e.g., `[0-6s]`) unless the user explicitly specifies multi-stage actions.
+   - ALWAYS specify timing/timecodes (e.g., `[0-Xs]`) covering the entire expected duration of the video, ending exactly at the expected duration; prefer a single timing span (e.g., `[0-6s]`) unless the user explicitly specifies multi-stage actions.
    - Maintain single continuous shot from the first frame without any jump cuts or scene cuts (`In a single unbroken scene`, `In a single continuous shot`, `No scene cuts`).
    - Include negative prompts to remove unwanted elements (`No dialogue`, `No embellishments`, `No extra sound effects`).
    - Enforce uniform, constant-speed pacing for camera movements unless the user explicitly specifies otherwise.

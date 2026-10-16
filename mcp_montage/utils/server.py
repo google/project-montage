@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import tomllib
 from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
@@ -80,13 +81,22 @@ class MCPServer:
   @asynccontextmanager
   async def lifespan(self, app: Starlette):
     async with self._http_app.router.lifespan_context(app) as _:
-      self._run_startup_hooks()
+      await self._run_startup_hooks()
       yield
 
-  def _run_startup_hooks(self) -> None:
-    """Run each registered startup hook once, in registration order."""
+  async def _run_startup_hooks(self) -> None:
+    """Run each registered startup hook once, in registration order.
+
+    A hook may be sync or async (return an awaitable, e.g. one that probes
+    several things concurrently internally); either way it's awaited to
+    completion before the next hook starts, so ordering and fail-fast
+    semantics (a hook raising stops the ones after it) hold regardless of
+    the mix.
+    """
     for hook in self._on_startup:
-      hook()
+      result = hook()
+      if inspect.isawaitable(result):
+        await result
 
   async def handle_sse(self, request: Request) -> Response:
     server = self.mcp._mcp_server

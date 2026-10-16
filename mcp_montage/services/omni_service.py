@@ -14,10 +14,15 @@
 
 """Omni model video generation services for Project Montage."""
 
+import math
 from typing import Literal
 
 from google.genai import types
 from schemas import VideoMetadata
+from schemas.duration import (
+  OMNI_MAX_DURATION_SECONDS,
+  OMNI_MIN_DURATION_SECONDS,
+)
 from utils import log
 from utils.image import convert_image_to_part
 
@@ -29,6 +34,32 @@ logger = log.get_logger()
 _OMNI_VIDEO_TASKS = Literal[
   "text_to_video", "image_to_video", "reference_to_video", "edit"
 ]
+
+
+def _omni_request_duration(
+  duration_seconds: int, transition_buffer_seconds: float
+) -> int:
+  """The clip length to request: net duration plus the transition buffer.
+
+  The same whole number goes to the prompt timecode and to the API, so the
+  model is never asked for two different lengths. A fractional total rounds
+  up so the buffer never comes up short.
+
+  Raises:
+    ValueError: The total falls outside the 3-10 s the API can generate.
+      Failing here surfaces as a per-item error instead of a silently
+      shortened clip that leaves the transition without real surplus.
+  """
+  total = math.ceil(duration_seconds + transition_buffer_seconds)
+  if not OMNI_MIN_DURATION_SECONDS <= total <= OMNI_MAX_DURATION_SECONDS:
+    raise ValueError(
+      f"Omni can only generate clips between {OMNI_MIN_DURATION_SECONDS} and "
+      f"{OMNI_MAX_DURATION_SECONDS} seconds, but duration_seconds="
+      f"{duration_seconds} plus transition_buffer_seconds="
+      f"{transition_buffer_seconds:g} needs {total}. Shorten the scene so "
+      f"that duration plus buffer is at most {OMNI_MAX_DURATION_SECONDS}."
+    )
+  return total
 
 
 async def generate_video_omni_service(
@@ -47,6 +78,10 @@ async def generate_video_omni_service(
     raise ValueError(
       "Either prompt or image_gcs_uri must be provided for video generation."
     )
+
+  request_duration = _omni_request_duration(
+    duration_seconds, transition_buffer_seconds
+  )
 
   logger.info(
     f"Queueing video generation for: '{image_gcs_uri}', prompt: '{prompt}'"
@@ -71,12 +106,12 @@ async def generate_video_omni_service(
   if prompt:
     contents.append(f"Text prompt: {prompt}")
 
-  # Omni has no duration API parameter -- duration reaches the model only
-  # as a [0-Xs] timecode built from this line, so the transition buffer is
-  # added here. ":g" keeps 7.0 rendering as "7" rather than "7.0", which
-  # the prompt builder turns into a cleaner timecode.
-  gross_duration = duration_seconds + transition_buffer_seconds
-  contents.append(f"Expected video duration: {gross_duration:g} seconds")
+  # The transition buffer is added to the requested length so the concat step
+  # has real surplus to spend on the transition. The duration is sent both as
+  # the [0-Xs] timecode the prompt builder writes and as the API's duration
+  # parameter; the model can still miss it slightly, which is why the concat
+  # step measures each clip instead of trusting the request.
+  contents.append(f"Expected video duration: {request_duration} seconds")
 
   if domain_constraints:
     contents.append(f"Constraints: {domain_constraints}")
@@ -105,6 +140,7 @@ async def generate_video_omni_service(
     aspect_ratio=aspect_ratio,
     output_dir=output_dir,
     output_gcs_uri=output_gcs_uri,
+    duration_seconds=request_duration,
   )
 
   logger.info(
@@ -132,6 +168,10 @@ async def generate_video_with_references_omni_service(
       "generation."
     )
 
+  request_duration = _omni_request_duration(
+    duration_seconds, transition_buffer_seconds
+  )
+
   logger.info(
     "Queueing reference-guided video generation using Omni for: "
     f"{image_gcs_uris}, prompts: '{prompt}'"
@@ -149,12 +189,9 @@ async def generate_video_with_references_omni_service(
   if prompt:
     contents.append(f"Text prompt: {prompt}")
 
-  # Omni has no duration API parameter -- duration reaches the model only
-  # as a [0-Xs] timecode built from this line, so the transition buffer is
-  # added here, mirroring generate_video_omni_service. ":g" keeps 7.0
-  # rendering as "7" rather than "7.0".
-  gross_duration = duration_seconds + transition_buffer_seconds
-  contents.append(f"Expected video duration: {gross_duration:g} seconds")
+  # Net duration plus transition buffer, sent as the prompt timecode and as
+  # the API duration, mirroring generate_video_omni_service.
+  contents.append(f"Expected video duration: {request_duration} seconds")
 
   if domain_constraints:
     contents.append(f"Constraints: {domain_constraints}")
@@ -183,6 +220,7 @@ async def generate_video_with_references_omni_service(
     aspect_ratio=aspect_ratio,
     output_dir=output_dir,
     output_gcs_uri=output_gcs_uri,
+    duration_seconds=request_duration,
   )
 
   logger.info(

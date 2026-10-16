@@ -16,28 +16,43 @@
 
 import base64
 import io
-import json
-import random
 import tempfile
 
+from google import genai
 from pydub import AudioSegment, effects
+from shared.config import config
 from shared.constants import (
-  GOOGLE_CLOUD_LOCATION,
+  GOOGLE_API_KEY,
   GOOGLE_CLOUD_PROJECT,
+  GOOGLE_GENAI_USE_VERTEXAI,
 )
 from utils import log
-from utils.google_api import send_request_to_google_api
-
-_LYRIA_ENDPOINT = f"https://aiplatform.googleapis.com/v1/projects/{GOOGLE_CLOUD_PROJECT}/locations/{GOOGLE_CLOUD_LOCATION}/publishers/google/models/lyria-002:predict"
 
 logger = log.get_logger()
+
+_DEFAULT_MUSIC_MODEL = "lyria-3-clip-preview"
+
+
+def _get_genai_client() -> genai.Client:
+  """Builds a genai client for Lyria requests.
+
+  Lyria 3 models are only served from the Vertex AI "global" location,
+  regardless of GOOGLE_CLOUD_LOCATION.
+  """
+  if GOOGLE_GENAI_USE_VERTEXAI:
+    return genai.Client(
+      vertexai=True,
+      project=GOOGLE_CLOUD_PROJECT,
+      location="global",
+    )
+  return genai.Client(api_key=GOOGLE_API_KEY)
 
 
 async def generate_music(
   prompt: str,
   local_dir: str | None = None,
 ) -> str:
-  """Generates music using the Lyria API.
+  """Generates music using the Lyria API via the Interactions API.
 
   Args:
       prompt: The prompt describing the music to generate.
@@ -46,40 +61,35 @@ async def generate_music(
   Returns:
       Path to the generated music file.
   """
-  seed = random.randint(0, 1000000)
+  music_model = config.get("music_model", _DEFAULT_MUSIC_MODEL)
 
   with tempfile.NamedTemporaryFile(
     suffix=".wav", dir=local_dir, delete=False
   ) as tmp_file:
     output_bgm_path = tmp_file.name
 
-  req = {
-    "instances": [
-      {
-        "prompt": prompt,
-        "negative_prompt": "",
-        "seed": seed,
-      }
-    ],
-    "parameters": {},
-  }
-
-  logger.info(f"Input request to lyria: {req}")
+  logger.info(f"Input request to lyria ({music_model}): {prompt}")
 
   try:
-    lyria_response = await send_request_to_google_api(_LYRIA_ENDPOINT, req)
-    lyria_response_json = json.loads(lyria_response)
+    client = _get_genai_client()
+    interaction = await client.aio.interactions.create(
+      model=music_model,
+      input=prompt,
+    )
     logger.info("Lyria get Response")
 
-    bytes_b64 = lyria_response_json["predictions"][0]["bytesBase64Encoded"]
-    decoded_audio_data = base64.b64decode(bytes_b64)
+    generated_audio = interaction.output_audio
+    if generated_audio is None or generated_audio.data is None:
+      raise ValueError("Lyria response did not contain audio output")
+
+    decoded_audio_data = base64.b64decode(generated_audio.data)
+    audio_format = (generated_audio.mime_type or "audio/mp3").split("/")[-1]
+    if audio_format == "mpeg":
+      audio_format = "mp3"
 
     audio_segment = AudioSegment.from_file(
       file=io.BytesIO(decoded_audio_data),
-      format="raw",
-      frame_rate=48000,
-      sample_width=2,
-      channels=2,
+      format=audio_format,
     )
     audio_segment_norm = effects.normalize(audio_segment)
     audio_segment_norm.export(output_bgm_path, format="wav")

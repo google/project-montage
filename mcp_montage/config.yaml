@@ -26,14 +26,13 @@
 # ============================================================================
 #
 # TEXT GENERATION (Gemini):
-#   - gemini-3.1-flash-lite (Default - balanced performance)
-#   - gemini-2.5-pro
-#   - gemini-2.5-flash
-#   - gemini-2.5-flash-lite
+#   - gemini-3.5-flash
+#   - gemini-3.5-flash-lite
+#   - gemini-3.1-flash-lite
 #
 # IMAGE GENERATION & EDITING (Gemini):
-#   - gemini-3.1-flash-image (Recommended for Project Montage)
-#   - gemini-2.5-flash-image
+#   - gemini-3.1-flash-image
+#   - gemini-3.1-flash-lite-image
 #
 # VIDEO GENERATION (Veo):
 #   - veo-3.1-generate-001 (Recommended - higher quality)
@@ -41,13 +40,33 @@
 #   - veo-3.1-generate-preview
 #   - veo-3.1-fast-generate-preview
 #
+# VIDEO GENERATION & EDITING (Gemini Omni):
+#   - gemini-omni-1.1-flash (Gemini API key)
+#   - gemini-omni-1.1-flash-preview (Vertex AI)
+#
+# MUSIC GENERATION (Lyria):
+#   - lyria-3-clip-preview (Default - fixed 30s clips, fast iteration)
+#   - lyria-3.5 (Full songs with verses/choruses/bridges, multi-minute)
+#
+# SPEECH GENERATION (Gemini TTS):
+#   - gemini-3.1-flash-tts-preview
+#
 # ============================================================================
 
 # Text generation model used for storyboard creation and prompt building
-gemini_model: gemini-3.5-flash
+gemini_model: gemini-3.8-flash
 
 # Image generation and editing model
 gemini_image_model: gemini-3.1-flash-image
 
 # Video generation model
 veo_model: veo-3.1-generate-001
+
+# Gemini Omni video generation/editing model
+gemini_omni_model: gemini-omni-1.1-flash-preview
+
+# Background music (BGM) generation model
+music_model: lyria-3-clip-preview
+
+# Text-to-speech generation model
+tts_model: gemini-3.1-flash-tts-preview

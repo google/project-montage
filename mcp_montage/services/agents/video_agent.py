@@ -12,15 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Base class for Video generation model."""
+"""Video generation agent: routes to either the Veo or the Omni backend."""
 
 import asyncio
-from typing import Any
+import base64
+import io
+import os
+import tempfile
+from typing import Any, Literal, get_args
 
 from google.genai import types
 from PIL import Image
+from schemas import VideoMetadata
+from schemas.duration import (
+  OMNI_MAX_DURATION_SECONDS,
+  OMNI_MIN_DURATION_SECONDS,
+)
 from schemas.media import RawMediaItem
 from shared.config import config
+from shared.constants import GOOGLE_GENAI_USE_VERTEXAI
 from tenacity import (
   retry,
   retry_if_exception_type,
@@ -29,10 +39,90 @@ from tenacity import (
 )
 from utils import log
 from utils import storage as storage_utils
+from utils.ffmpeg import FfmpegRunner
 
 from services.agents import base_agent
 
 logger = log.get_logger()
+ffmpeg = FfmpegRunner()
+
+_VideoAgentBackend = Literal["veo", "omni"]
+
+_OMNI_SUPPORT_ASPECT_RATIOS = Literal["16:9", "9:16"]
+_OMNI_SUPPORT_RESOLUTIONS = Literal["360p", "720p", "1080p", "4k"]
+_OMNI_SUPPORT_MAXIMUM_IMAGE_COUNT = 6
+
+_DEFAULT_AGENT_NAMES: dict[str, str] = {
+  "veo": "Veo 3 video generation model",
+  "omni": "Gemini Omni model",
+}
+
+_DEFAULT_MODEL_NAMES: dict[str, str] = {
+  "veo": config.get("veo_model", "veo-3.1-fast-generate-001"),
+  "omni": config.get("gemini_omni_model", "gemini-omni-1.1-flash"),
+}
+
+
+def _build_omni_response_format(
+  aspect_ratio: str,
+  duration_seconds: int | None = None,
+  resolution: str | None = None,
+) -> dict[str, str]:
+  """Builds the Interactions API `response_format` for an Omni video request.
+
+  Optional fields are left out unless requested, so a call that sets neither
+  reproduces the request the agent sent before they existed.
+
+  Raises:
+    ValueError: `duration_seconds` is not an int in 3-10, or `resolution` is
+      not one of the supported values.
+  """
+  response_format: dict[str, str] = {
+    "type": "video",
+    "aspect_ratio": aspect_ratio,
+  }
+
+  if duration_seconds is not None:
+    if (
+      isinstance(duration_seconds, bool)
+      or not isinstance(duration_seconds, int)
+      or not (
+        OMNI_MIN_DURATION_SECONDS
+        <= duration_seconds
+        <= OMNI_MAX_DURATION_SECONDS
+      )
+    ):
+      raise ValueError(
+        f"Omni duration must be an integer between {OMNI_MIN_DURATION_SECONDS} "  # noqa: E501
+        f"and {OMNI_MAX_DURATION_SECONDS} seconds, got {duration_seconds!r}."
+      )
+    response_format["duration"] = f"{duration_seconds}s"
+
+  if resolution is not None:
+    supported = get_args(_OMNI_SUPPORT_RESOLUTIONS)
+    if resolution not in supported:
+      raise ValueError(
+        f"Unsupported Omni resolution {resolution!r}. Expected one of {list(supported)}."  # noqa: E501
+      )
+    response_format["resolution"] = resolution
+
+  return response_format
+
+
+def _tag_frame_roles(text: str) -> str:
+  """Prefixes the `<FIRST_FRAME>` / `<LAST_FRAME>` tags the prompt lacks.
+
+  An explicit `[# Sources ...]` declaration binds the frames itself and is
+  left untouched.
+  """
+  if "[# Sources" in text:
+    return text
+  missing = [
+    tag for tag in ("<FIRST_FRAME>", "<LAST_FRAME>") if tag not in text
+  ]
+  if not missing:
+    return text
+  return f"{' '.join(missing)} {text}"
 
 
 class VideoRAIFilteredError(Exception):
@@ -53,24 +143,50 @@ class VideoRAIFilteredError(Exception):
     self.image_uri = image_uri
 
 
-class VeoAgent(base_agent.BaseAgent):
-  """Video generation agent"""
+class VideoAgent(base_agent.BaseAgent):
+  """Video generation agent, backed by either Veo or Gemini Omni.
+
+  Both backends live on one class because they share a single
+  `genai_client`/`model_config` lifecycle from `BaseAgent`; the `backend`
+  chosen at construction time determines which set of methods is usable,
+  and which model config default applies.
+  """
 
   def __init__(
     self,
-    agent_name: str = "Veo 3 video generation model",
-    model_name: str = config.get("veo_model", "veo-3.1-fast-generate-001"),
+    backend: _VideoAgentBackend = "veo",
+    agent_name: str | None = None,
+    model_name: str | None = None,
     model_config: dict[str, Any] | None = None,
     automatic_function_calling: bool = False,
   ):
+    if backend not in _DEFAULT_MODEL_NAMES:
+      raise ValueError(
+        f"Unknown video agent backend: {backend!r}. "
+        f"Expected one of {sorted(_DEFAULT_MODEL_NAMES)}."
+      )
+    self.backend: _VideoAgentBackend = backend
     if model_config is None:
       model_config = {}
     super().__init__(
-      agent_name=agent_name,
-      model_name=model_name,
+      agent_name=agent_name or _DEFAULT_AGENT_NAMES[backend],
+      model_name=model_name or _DEFAULT_MODEL_NAMES[backend],
       model_config=model_config,
       automatic_function_calling=automatic_function_calling,
     )
+
+  def _require_backend(
+    self, required: _VideoAgentBackend, method_name: str
+  ) -> None:
+    if self.backend != required:
+      raise ValueError(
+        f"{method_name} requires backend={required!r}, "
+        f"but this VideoAgent was constructed with backend={self.backend!r}."
+      )
+
+  # ---------------------------------------------------------------------
+  # Veo backend
+  # ---------------------------------------------------------------------
 
   async def _validate_video_operation(
     self,
@@ -221,6 +337,7 @@ class VeoAgent(base_agent.BaseAgent):
     output_gcs_uri: str | None = None,
     generate_audio: bool = False,
   ) -> list[str]:
+    self._require_backend("veo", "text_to_videos")
     logger.info(f"Generating videos using {self.model_name}")
     logger.debug(self._build_request_log(prompt))
 
@@ -255,8 +372,6 @@ class VeoAgent(base_agent.BaseAgent):
     image_bytes: bytes,
     target_aspect_ratio: float | None = None,
   ) -> tuple[types.Image, str, float]:
-    import io
-
     with Image.open(io.BytesIO(image_bytes)) as img:
       width, height = img.size
       img_format = img.format.lower() if img.format else "png"
@@ -340,6 +455,7 @@ class VeoAgent(base_agent.BaseAgent):
     generate_audio: bool = False,
     image_uri: str | None = None,
   ) -> list[str]:
+    self._require_backend("veo", "image_to_videos")
     logger.info(f"Generating videos using {self.model_name}")
     logger.debug(self._build_request_log(prompt))
 
@@ -393,3 +509,272 @@ class VeoAgent(base_agent.BaseAgent):
       raise Exception(
         "Video generation failed: no output directory was created.",  # noqa: E501
       )
+
+  # ---------------------------------------------------------------------
+  # Omni backend
+  # ---------------------------------------------------------------------
+
+  async def generate_video(
+    self,
+    text: str,
+    image_gcs_uris: list[str],
+    output_dir: str,
+    aspect_ratio: _OMNI_SUPPORT_ASPECT_RATIOS = "16:9",
+    output_gcs_uri: str | None = None,
+    duration_seconds: int | None = None,
+    resolution: _OMNI_SUPPORT_RESOLUTIONS | None = None,
+    last_frame_gcs_uri: str | None = None,
+  ) -> VideoMetadata:
+    """Generates a video with Omni from text and optional images.
+
+    Args:
+      text: The prompt.
+      image_gcs_uris: Images sent with the prompt (first frame or references).
+      output_dir: Local scratch directory.
+      aspect_ratio: `"16:9"` or `"9:16"`.
+      output_gcs_uri: GCS destination for the generated video.
+      duration_seconds: Clip length, an integer from 3 to 10. Omitted from the
+        request when None, leaving the length to the model.
+      resolution: Output resolution. Omitted when None (the API default is
+        720p).
+      last_frame_gcs_uri: Image the video should end on. Needs exactly one
+        first-frame image in `image_gcs_uris`.
+    """
+    self._require_backend("omni", "generate_video")
+    logger.info(f"Executing generate video using {self.model_name}")
+
+    if len(image_gcs_uris) > _OMNI_SUPPORT_MAXIMUM_IMAGE_COUNT:
+      raise ValueError(
+        f"Too many images provided. Maximum number of images is {_OMNI_SUPPORT_MAXIMUM_IMAGE_COUNT}."  # noqa: E501
+      )
+
+    if not text:
+      raise ValueError("Text prompt is required for video generation.")
+
+    if last_frame_gcs_uri and len(image_gcs_uris) != 1:
+      raise ValueError(
+        "A last frame requires exactly one first frame image in "
+        f"image_gcs_uris, got {len(image_gcs_uris)}."
+      )
+
+    response_format = _build_omni_response_format(
+      aspect_ratio, duration_seconds, resolution
+    )
+
+    logger.info(f"Processing {len(image_gcs_uris)} images.")
+
+    logger.info(
+      f"Creating video using {self.model_name} with response format {response_format}"  # noqa: E501
+    )
+
+    inputs: list[dict[str, Any]] = []
+    for image_gcs_uri in image_gcs_uris:
+      uri, mime_type = await self._resolve_media_uri(image_gcs_uri, "image/png")
+      inputs.append({"type": "image", "uri": uri, "mime_type": mime_type})
+    if last_frame_gcs_uri:
+      uri, mime_type = await self._resolve_media_uri(
+        last_frame_gcs_uri, "image/png"
+      )
+      inputs.append({"type": "image", "uri": uri, "mime_type": mime_type})
+      text = _tag_frame_roles(text)
+    inputs.append({"type": "text", "text": text})
+
+    interaction = await self.genai_client.aio.interactions.create(
+      model=self.model_name,
+      input=inputs,
+      response_format=response_format,
+      timeout=600,
+    )
+
+    return await self._process_and_save_interaction_output(
+      interaction=interaction,
+      output_dir=output_dir,
+      output_gcs_uri=output_gcs_uri,
+    )
+
+  async def generate_video_from_references(
+    self,
+    text: str,
+    image_gcs_uris: list[str],
+    output_dir: str,
+    aspect_ratio: _OMNI_SUPPORT_ASPECT_RATIOS = "16:9",
+    output_gcs_uri: str | None = None,
+    duration_seconds: int | None = None,
+    resolution: _OMNI_SUPPORT_RESOLUTIONS | None = None,
+  ) -> VideoMetadata:
+    """Generates a video with Omni guided by reference images.
+
+    `duration_seconds` and `resolution` behave as in `generate_video`.
+    """
+    self._require_backend("omni", "generate_video_from_references")
+    logger.info(
+      f"Executing generate video from reference using {self.model_name}"
+    )
+
+    if len(image_gcs_uris) > _OMNI_SUPPORT_MAXIMUM_IMAGE_COUNT:
+      raise ValueError(
+        "Too many images provided. Maximum number of images is "
+        f"{_OMNI_SUPPORT_MAXIMUM_IMAGE_COUNT}."
+      )
+
+    if not text:
+      raise ValueError("Text prompt is required for video generation.")
+
+    response_format = _build_omni_response_format(
+      aspect_ratio, duration_seconds, resolution
+    )
+
+    logger.info(f"Processing {len(image_gcs_uris)} images.")
+
+    logger.info(
+      f"Creating video using {self.model_name} with response format {response_format}"  # noqa: E501
+    )
+
+    inputs: list[dict[str, Any]] = []
+    for image_gcs_uri in image_gcs_uris:
+      uri, mime_type = await self._resolve_media_uri(image_gcs_uri, "image/png")
+      inputs.append({"type": "image", "uri": uri, "mime_type": mime_type})
+    if text:
+      inputs.append({"type": "text", "text": text})
+
+    interaction = await self.genai_client.aio.interactions.create(
+      model=self.model_name,
+      input=inputs,
+      generation_config={
+        "video_config": {
+          "task": "reference_to_video",
+        }
+      },
+      response_format=response_format,
+      timeout=600,
+    )
+
+    return await self._process_and_save_interaction_output(
+      interaction=interaction,
+      output_dir=output_dir,
+      output_gcs_uri=output_gcs_uri,
+    )
+
+  async def edit_video(
+    self,
+    text: str,
+    video_gcs_uri: str,
+    output_dir: str,
+    aspect_ratio: _OMNI_SUPPORT_ASPECT_RATIOS = "16:9",
+    output_gcs_uri: str | None = None,
+  ) -> VideoMetadata:
+    self._require_backend("omni", "edit_video")
+    logger.info(f"Executing stateful video editing using {self.model_name}")
+
+    if not text:
+      raise ValueError("Text prompt is required for video editing.")
+
+    logger.info(
+      f"Editing video: {video_gcs_uri} with text prompt: {text} | Aspect ratio: {aspect_ratio}"  # noqa: E501
+    )
+
+    video_uri, video_mime_type = await self._resolve_media_uri(
+      video_gcs_uri, "video/mp4"
+    )
+    inputs: list[dict[str, Any]] = [
+      {"type": "video", "uri": video_uri, "mime_type": video_mime_type},
+      {"type": "text", "text": text},
+    ]
+
+    interaction = await self.genai_client.aio.interactions.create(
+      model=self.model_name,
+      input=inputs,
+    )
+
+    return await self._process_and_save_interaction_output(
+      interaction=interaction,
+      output_dir=output_dir,
+      output_gcs_uri=output_gcs_uri,
+    )
+
+  async def _resolve_media_uri(
+    self, gcs_uri: str, mime_type: str
+  ) -> tuple[str, str]:
+    """Resolve a gs:// URI into a URI the Interactions API can read.
+
+    Vertex AI's backend can dereference gs:// URIs directly, but the public
+    Gemini API cannot: the media must be uploaded via the Files API first
+    and referenced by the returned file URI, or the request is rejected
+    with `400 invalid_argument`.
+    """
+    if GOOGLE_GENAI_USE_VERTEXAI:
+      return gcs_uri, mime_type
+
+    data = storage_utils.download_bytes_from_gcs(gcs_uri)
+    uploaded_file = await self.genai_client.aio.files.upload(
+      file=io.BytesIO(data),
+      config=types.UploadFileConfig(mime_type=mime_type),
+    )
+    uploaded_file = await self._wait_for_file_active(uploaded_file)
+    return uploaded_file.uri, uploaded_file.mime_type or mime_type
+
+  async def _wait_for_file_active(
+    self,
+    file_obj: Any,
+    poll_interval: float = 2.0,
+    max_attempts: int = 60,
+  ) -> Any:
+    """Poll a Files API upload until it leaves the PROCESSING state."""
+    attempt = 0
+    while attempt < max_attempts:
+      state = getattr(file_obj, "state", None)
+      state_name = getattr(state, "name", str(state))
+      if state_name == "ACTIVE":
+        return file_obj
+      if state_name == "FAILED":
+        raise Exception(
+          f"Files API upload failed to process: {getattr(file_obj, 'name', '')}"  # noqa: E501
+        )
+      await asyncio.sleep(poll_interval)
+      file_obj = await self.genai_client.aio.files.get(name=file_obj.name)
+      attempt += 1
+    raise TimeoutError(
+      f"Files API upload did not become ACTIVE in time: {getattr(file_obj, 'name', '')}"  # noqa: E501
+    )
+
+  async def _process_and_save_interaction_output(
+    self,
+    interaction: Any,
+    output_dir: str,
+    output_gcs_uri: str | None = None,
+  ) -> VideoMetadata:
+    """Helper to extract video bytes from interaction and save to GCS."""
+    output_video = getattr(interaction, "output_video", None)
+    if not output_video:
+      raise Exception(
+        f"No video generated by Omni model ({self.model_name}). Status: {getattr(interaction, 'status', 'unknown')}, "  # noqa: E501
+      )
+
+    video_bytes: bytes | None = None
+    video_mime_type: str = getattr(output_video, "mime_type", "video/mp4")
+
+    if getattr(output_video, "data", None):
+      video_bytes = base64.b64decode(output_video.data)
+    elif getattr(output_video, "uri", None):
+      video_bytes = await self.genai_client.aio.files.download(
+        file=output_video.uri
+      )
+
+    if not video_bytes:
+      raise Exception("No video bytes returned from Omni interaction output.")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+      local_video_path = os.path.join(temp_dir, "omni_output.mp4")
+      with open(local_video_path, "wb") as f:
+        f.write(video_bytes)
+      duration_seconds = ffmpeg.get_video_duration(local_video_path)
+
+    logger.info("Saving video output")
+
+    gcs_uris: list[str] = storage_utils.save_media_batch(
+      media_items=[RawMediaItem(data=video_bytes, mime_type=video_mime_type)],
+      output_dir=output_dir,
+      output_gcs_uri=output_gcs_uri,
+      file_prefix="video",
+    )
+    return VideoMetadata(gcs_uris[0], duration_seconds=duration_seconds)

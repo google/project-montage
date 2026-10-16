@@ -22,6 +22,7 @@ uvicorn mcp_montage.server:app --port 8001 --reload
 
 import os
 
+from services.model_availability import verify_configured_models
 from services.speech_service import warm_up_forced_alignment_model
 from shared.constants import GCS_BUCKET_NAME
 from tools import register_all_tools
@@ -34,13 +35,28 @@ A Media Production server designed to provide advanced image and video generatio
 It enables users to create video stories from text and image inputs.
 """  # noqa: E501
 
+# Confirm every config.yaml model exists on its currently selected client
+# (Vertex AI vs. the Gemini Developer API use different model ids for the
+# same model often enough that config.yaml drifts out of sync with
+# GOOGLE_GENAI_USE_VERTEXAI) before doing any other startup work. Set
+# VERIFY_CONFIGURED_MODELS=false to skip it, e.g. when credentials aren't
+# available locally.
+_verify_models_enabled = os.getenv(
+  "VERIFY_CONFIGURED_MODELS", "true"
+).strip().lower() not in {"false", "0", "no"}
+
 # Warm up the forced-alignment model at boot so the ~1.2 GB load doesn't spike
 # memory mid-request (the OOM seen on small Cloud Run instances). Set
 # WARM_UP_FORCED_ALIGNMENT=false to skip it locally and keep startup light.
 _warm_up_enabled = os.getenv(
   "WARM_UP_FORCED_ALIGNMENT", "true"
 ).strip().lower() not in {"false", "0", "no"}
-_startup_hooks = [warm_up_forced_alignment_model] if _warm_up_enabled else []
+
+_startup_hooks = []
+if _verify_models_enabled:
+  _startup_hooks.append(verify_configured_models)
+if _warm_up_enabled:
+  _startup_hooks.append(warm_up_forced_alignment_model)
 
 server = MCPServer(
   MCPServerConfig(

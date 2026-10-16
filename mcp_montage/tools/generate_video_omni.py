@@ -54,7 +54,7 @@ class OmniVideoGenerationRequest:
     int,
     Field(
       description=(
-        "Desired duration of the generated video in seconds. Default is 6"
+        "Desired net duration of the generated video in seconds. Default is 6. Omni makes 3-10 second clips, so duration_seconds + transition_buffer_seconds (rounded up) must be between 3 and 10; a longer scene fails with an error entry."  # noqa: E501
       )
     ),
   ] = 6
@@ -100,7 +100,7 @@ class OmniReferenceVideoGenerationRequest:
     int,
     Field(
       description=(
-        "Desired duration of the generated video in seconds. Default is 6"
+        "Desired net duration of the generated video in seconds. Default is 6. Omni makes 3-10 second clips, so duration_seconds + transition_buffer_seconds (rounded up) must be between 3 and 10; a longer scene fails with an error entry."  # noqa: E501
       )
     ),
   ] = 6
@@ -142,7 +142,7 @@ def register_generate_video_omni_tool(
                 - prompt (string): A text prompt describing a video.
                 - image_gcs_uri (string): GCS URI of the first-frame image used for video generation.
                 - aspect_ratio: Aspect ratio of output video ('16:9' or '9:16'). Default to 16:9
-                - duration_seconds (int): Desired duration of the generated video in seconds.
+                - duration_seconds (int): Desired net duration of the generated video in seconds. duration_seconds + transition_buffer_seconds must be between 3 and 10, the range Omni can generate.
                 - transition_buffer_seconds (float): Extra seconds generated for the following transition to consume. Pass the storyboard's transition_buffer_seconds for every scene except the last, which passes 0.0.
                 - domain_constraints (string): Optional domain-specific constraints appended to Gemini call in this tool.
 
@@ -206,7 +206,7 @@ def register_generate_video_with_references_omni_tool(
                 - image_gcs_uris: GCS URIs of 1 to 6 reference images guiding the video.
                 - prompt (string): A text prompt describing a video.
                 - aspect_ratio: Aspect ratio of output video ('16:9' or '9:16'). Default to 16:9
-                - duration_seconds (int): Desired duration of the generated video in seconds.
+                - duration_seconds (int): Desired net duration of the generated video in seconds. duration_seconds + transition_buffer_seconds must be between 3 and 10, the range Omni can generate.
                 - transition_buffer_seconds (float): Extra seconds generated for the following transition to consume. Pass the storyboard's transition_buffer_seconds for every scene except the last, which passes 0.0.
                 - domain_constraints (string): Optional domain-specific constraints appended to Gemini call in this tool.
 

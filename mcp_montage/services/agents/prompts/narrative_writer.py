@@ -101,6 +101,7 @@ Rules:
 3.  Ensure the timing matches the actions or pacing of the video.
 4.  Keep the narration concise and engaging.
 5.  If the user provides a prompt, prioritize that for the language, style, and content of the narration.
+    If the Storyboard JSON has a `narrative_direction`, it is the user's own request for the narration: follow it for the language, voice character, tone and narrative approach, ahead of anything you would infer from the video. A prompt, when given, still takes precedence over it.
 6.  The total duration of subtitles should not exceed the video duration.
 7.  Write all numbers as spoken words in the narration language -- never use digits, symbols, or numeric notation. English examples (apply the same rule in whatever language you narrate in):
     - Integers: "3" → "three", "10" → "ten", "100" → "one hundred"

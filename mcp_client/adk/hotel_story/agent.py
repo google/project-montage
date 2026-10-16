@@ -87,7 +87,7 @@ else:
   )
 
 root_agent = LlmAgent(
-  model="gemini-3.5-flash",
+  model="gemini-3.8-flash",
   name="OrchestratorAgent",
   instruction=SYSTEM_INSTRUCTION,
   tools=[

@@ -42,7 +42,7 @@ class GenerateNarrativeRequest:
   storyboard: Annotated[
     str,
     Field(
-      description="Optional storyboard JSON-as-string produced by `generate_storyboard_by_text` / `generate_storyboard_by_image`. Passed to Gemini so dialogue timing and content stay anchored to each scene."  # noqa: E501
+      description="Optional storyboard JSON-as-string produced by `generate_storyboard_by_text` / `generate_storyboard_by_image`. Pass the whole storyboard unchanged. It anchors dialogue timing and content to each scene, and its `narrative_direction` (the narration's language, voice, accent and tone, written from the user's request) is followed when writing the narration and casting the voice."  # noqa: E501
     ),
   ] = ""
   domain_constraints: Annotated[
@@ -71,7 +71,7 @@ def register_generate_narrative_tool(
         request: A GenerateNarrativeRequest object containing:
                  - video_gcs_uri: GCS URI of the video to generate narration for.
                  - prompt: Optional text prompt guiding the narration style and content.
-                 - storyboard: Optional storyboard JSON-as-string from the storyboard generation step; supplying it helps the narration stay aligned with each scene's intent and timing.
+                 - storyboard: Optional storyboard JSON-as-string from the storyboard generation step. Pass it unchanged: it keeps the narration aligned with each scene's intent and timing, and its `narrative_direction` sets the narration's language, voice, accent and tone. Do not call this tool at all when the storyboard's `has_narrative` is false.
 
     Returns:
       A Narrative object containing:

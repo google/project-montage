@@ -17,6 +17,7 @@
 from google.genai import types
 from schemas import AudioMetadata
 from schemas.media import RawMediaItem
+from shared.config import config
 from utils import log
 from utils.ffmpeg import FfmpegRunner
 from utils.image import convert_image_to_part
@@ -24,6 +25,7 @@ from utils.storage import save_media_batch
 
 from services import lyria_service
 from services.agents.factory import AgentFactory
+from services.agents.prompts.music_prompt_builder import describe_music_model
 
 logger = log.get_logger()
 
@@ -51,9 +53,12 @@ async def generate_bgm_music(
     "music_prompt_builder",
   )
 
+  music_model = config.get("music_model", "lyria-3-clip-preview")
+
   user_prompt_parts: types.ContentUnionDict = [
     "Video:",
     convert_image_to_part(image=video_gcs_uri, mime_type="video/mp4"),
+    f"Target music model: {describe_music_model(music_model)}",
   ]
 
   if prompt:

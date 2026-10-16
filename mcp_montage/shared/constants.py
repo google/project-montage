@@ -41,5 +41,5 @@ VIEW_ENDPOINT = os.getenv(
 # Estimated number of spoken characters per second, measured against the
 # ROMANIZED transcript of a narration line (for English the romanization is
 # effectively the text itself). Used as the per-line length budget by the
-# narrative_writer, narrative_refiner, and voice_profile_picker prompts.
+# narrative_writer, narrative_refiner, and voice_profile_generator prompts.
 MAX_CHARS_PER_SECOND: int = 15

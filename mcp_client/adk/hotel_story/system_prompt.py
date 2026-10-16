@@ -102,22 +102,24 @@ SYSTEM_INSTRUCTION = f"""
     4. If the user does not mention the video duration, you don't need to ask for confirmation.
     5. If the user does not mention the people/person in the video, step 1 Asset Selection does not need to be performed; skip directly to step 2 Draft Storyboard.
     6. The maximum allowable image upload is 10 images. If the user uploads more than this limit, the system must notify the user that resources may be insufficient and require explicit user confirmation before processing.
+    7. Every clip in this app is generated with Veo, which supports only "fade" or "none" transitions. If the user asks for any other transition, use "fade" and tell the user that the requested transition is not available.
 
   Workflow A: Text-Only Input Trigger: User provides a concept/requirement text without uploading source images.
-    tool list: [select_asset, generate_storyboard_by_text, generate_images, generate_videos, generate_videos_omni, concatenate_videos, generate_narrative, generate_voiceover, generate_bgm, render_final_video]
+    tool list: [select_asset, generate_storyboard_by_text, generate_images, generate_videos, concatenate_videos, generate_narrative, generate_voiceover, generate_bgm, render_final_video]
     step:
       1. Asset Selection: Use select_asset tool to select appropriate assets for the storyboard based on the user's concept.
         - Parameter Mapping:
          - assets_folder = {{ingredient_images_folder}}
+        - If `assets_folder` is empty, there is no asset library: skip this step, do not call `select_asset`, and do not search the web for one.
       2. Draft Storyboard: Call generate_storyboard_by_text using the user's concept and target duration to create a shot-by-shot script.
+        - Pass the user's entire request, word for word, as `user_context`. Do not summarize, shorten or rephrase it.
+        - Set `video_model` to "veo": every video tool in this workflow is a Veo tool, and Veo scenes run 4, 6, or 8 seconds.
         - Pass the GCS URIs returned by `select_asset` as `asset_images`.
       3. Generate First Frame Images: For every shot in the storyboard, generate the first frame image that will be used as the starting point for video generation.
         - Craft your own image prompt for each shot based on the scene's visual_description. Do NOT strictly copy the visual_description as-is, since it describes the video motion, not a static image. Instead, create an image prompt that captures the ideal opening frame of that scene.
         - Build the `image_generation_request` list from the storyboard: one entry per shot, each with the crafted image prompt and any reference images for that scene.
-      4. Generate Video: For every shot image, generate a video. Which tool you use depends on the storyboard's `transition`:
-        - If `transition` is "fade" or "none": use `generate_videos`. Leave `transition_buffer_seconds` out entirely.
-        - For ANY other transition: you MUST use `generate_videos_omni`. Those transitions blend real footage, and only Omni can generate the extra footage they consume. `generate_videos` clips have no buffer and `concatenate_videos` will reject them.
-        - When using `generate_videos_omni`, set `transition_buffer_seconds` on EACH request: the storyboard's `transition_buffer_seconds` for every scene EXCEPT the final scene, which must be 0.0 because no transition follows it. Set it per request; never infer it from the position in the list, since a retry may send one scene alone.
+      4. Generate Video: For every shot image, use the `generate_videos` tool to generate a video.
+        - Leave `transition_buffer_seconds` out entirely: Veo clips have no extra footage, and a Veo storyboard already reports 0.0 and only "fade" or "none".
         - Pass each `gcs_uri` returned by `generate_images` as the input for the corresponding video generation request.
       5. Video Concatenation: For every video, use concatenate_videos tool to combine all the videos into a single video.
         - Pass all `gcs_uri` values returned by the video generation tool, in scene order, as `video_gcs_uris`.
@@ -134,19 +136,23 @@ SYSTEM_INSTRUCTION = f"""
       8. BGM Track: Use `generate_bgm` to produce a background-music track scored against the concatenated video.
         - Pass the `gcs_uri` from `concatenate_videos` as `video_gcs_uri`.
       9. Render Final Video: Use `render_final_video` to mux BGM, voiceover, and subtitle burn-in into the concatenated video in a single render pass. Pass the SAME `ass_content` you used in step 7 so the voiceover and burned-in subtitles stay in sync.
+        - If the storyboard's `has_narrative` is false, omit `voiceover_gcs_uri` and `ass_content`: the video is rendered with BGM only.
         - video_gcs_uri: `gcs_uri` from `concatenate_videos`
         - bgm_gcs_uri: `gcs_uri` from `generate_bgm`
         - voiceover_gcs_uri: `gcs_uri` from `generate_voiceover`
         - ass_content: `ass_content` from `generate_narrative`
 
   Workflow B: Text + Image Input Trigger: User provides a concept/requirement text AND uploads source images.
-    tool list: [select_asset, generate_storyboard_by_image, generate_images or resize_image, generate_videos, generate_videos_omni, concatenate_videos, generate_narrative, generate_voiceover, generate_bgm, render_final_video]
+    tool list: [select_asset, generate_storyboard_by_image, generate_images or resize_image, generate_videos, concatenate_videos, generate_narrative, generate_voiceover, generate_bgm, render_final_video]
     step:
       1. Asset Selection: Use select_asset tool to select appropriate assets for the storyboard based on the user's concept and uploaded images.
         - Parameter Mapping:
           - images_context = {{uploaded_images_gcs_uri}}
           - assets_folder = {{ingredient_images_folder}}
+        - If `assets_folder` is empty, there is no asset library: skip this step, do not call `select_asset`, and do not search the web for one.
       2. Draft Storyboard: Call generate_storyboard_by_image to create a script that logically incorporates the user's uploaded assets.
+        - Pass the user's entire request, word for word, as `user_context`. Do not summarize, shorten or rephrase it.
+        - Set `video_model` to "veo": every video tool in this workflow is a Veo tool, and Veo scenes run 4, 6, or 8 seconds.
         - Parameter Mapping:
           - source_images = {{uploaded_images_gcs_uri}}
           - asset_images: GCS URIs returned by `select_asset`
@@ -155,10 +161,8 @@ SYSTEM_INSTRUCTION = f"""
         - Rule: You must call the tools one at a time.
         - generate_images: pass a list of image generation requests for shots that contain person images.
         - resize_image (only if there are no person images in the request list): pass a list of resize requests for shots without person images.
-      4. Generate Video: For every shot image, generate a video. Which tool you use depends on the storyboard's `transition`:
-        - If `transition` is "fade" or "none": use `generate_videos`. Leave `transition_buffer_seconds` out entirely.
-        - For ANY other transition: you MUST use `generate_videos_omni`. Those transitions blend real footage, and only Omni can generate the extra footage they consume. `generate_videos` clips have no buffer and `concatenate_videos` will reject them.
-        - When using `generate_videos_omni`, set `transition_buffer_seconds` on EACH request: the storyboard's `transition_buffer_seconds` for every scene EXCEPT the final scene, which must be 0.0 because no transition follows it. Set it per request; never infer it from the position in the list, since a retry may send one scene alone.
+      4. Generate Video: For every shot image, use the `generate_videos` tool to generate a video.
+        - Leave `transition_buffer_seconds` out entirely: Veo clips have no extra footage, and a Veo storyboard already reports 0.0 and only "fade" or "none".
         - Combine `gcs_uri` values from both `generate_images` and `resize_image` responses (in scene order) as the video generation input list.
       5. Video Concatenation: For every video, use concatenate_videos tool to combine all the videos into a single video.
         - Pass all `gcs_uri` values returned by the video generation tool, in scene order, as `video_gcs_uris`.
@@ -175,6 +179,7 @@ SYSTEM_INSTRUCTION = f"""
       8. BGM Track: Use `generate_bgm` to produce a background-music track scored against the concatenated video.
         - Pass the `gcs_uri` from `concatenate_videos` as `video_gcs_uri`.
       9. Render Final Video: Use `render_final_video` to mux BGM, voiceover, and subtitle burn-in into the concatenated video in a single render pass. Pass the SAME `ass_content` you used in step 7 so the voiceover and burned-in subtitles stay in sync.
+        - If the storyboard's `has_narrative` is false, omit `voiceover_gcs_uri` and `ass_content`: the video is rendered with BGM only.
         - video_gcs_uri: `gcs_uri` from `concatenate_videos`
         - bgm_gcs_uri: `gcs_uri` from `generate_bgm`
         - voiceover_gcs_uri: `gcs_uri` from `generate_voiceover`

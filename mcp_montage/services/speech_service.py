@@ -31,9 +31,19 @@ from utils.ffmpeg import FfmpegRunner
 from utils.storage import upload_file_to_gcs
 
 from services.agents.factory import AgentFactory
-from services.agents.prompts.voice_profile_picker import (
+from services.agents.prompts.voice_profile_generator import (
+  AUDIO_PROFILE_EXAMPLES,
+  DEFAULT_ACCENT,
+  DEFAULT_AUDIO_PROFILE,
+  DEFAULT_CONTEXT,
+  DEFAULT_PACE,
   DEFAULT_VOICE_NAME,
+  DEFAULT_VOICE_STYLE,
+  MAX_PROFILE_CONTEXT_CHARS,
+  MAX_PROFILE_FIELD_CHARS,
+  PACE_EXAMPLES,
   VOICE_CONFIG,
+  VOICE_STYLE_EXAMPLES,
 )
 
 logger = log.get_logger()
@@ -80,48 +90,6 @@ _device = None
 _model = None
 _tokenizer = None
 _aligner = None
-
-
-AUDIO_PROFILES: dict[str, str] = {
-  "warm_premium_commercial": (
-    "A smooth, premium commercial voice -- polished and inviting."
-  ),
-  "energetic_promo": ("A high-energy hype voice that lands every consonant."),
-  "professional_newscaster": ("A clear, authoritative broadcast voice."),
-  "intimate_confidant": ("A close, breathy voice that feels one-to-one."),
-  "friendly_conversationalist": (
-    "A warm, casual voice that talks with the listener, not at them."
-  ),
-  "sophisticated_luxury": ("A poised, refined voice with deliberate cadence."),
-  "documentary_narrator": (
-    "A grounded, observational voice with measured authority."
-  ),
-}
-
-VOICE_STYLES: dict[str, str] = {
-  "vocal_smile": (
-    "Vocal Smile -- the soft palate is raised to keep the tone bright, sunny, and explicitly inviting."  # noqa: E501
-  ),
-  "newscaster": (
-    "Newscaster -- professional, authoritative, clear articulation with standard broadcast cadence."  # noqa: E501
-  ),
-  "whisper": ("Whisper -- intimate, breathy, close-to-mic proximity effect."),  # noqa: E501
-  "empathetic": (
-    "Empathetic -- warm, understanding, soft tone with gentle inflections."
-  ),
-  "promo_hype": (
-    "Promo/Hype -- high energy, punchy consonants, elongated vowels on excitement words."  # noqa: E501
-  ),
-  "deadpan": ("Deadpan -- flat affect, minimal pitch variation, dry delivery."),
-}
-
-PACE_OPTIONS: dict[str, str] = {
-  "natural": "Natural conversational pace.",
-  "rapid_fire": "Fast, energetic pace.",
-  "the_drift": (
-    "The Drift -- slow, liquid, zero urgency. Long pauses for breath."
-  ),
-}
 
 
 @dataclass(slots=True)
@@ -756,41 +724,94 @@ def _format_overrun_report(overruns: list[ChunkOverrun]) -> str:
   )
 
 
+def pacing_context(romanization: list[str] | None) -> str | None:
+  """Renders the romanized transcript as context for the profile generator.
+
+  The generator's pace heuristic budgets characters per second on romanized
+  text, so it needs this to measure density correctly in a non-Latin script.
+  Returns None when there is no romanization to give.
+  """
+  if not romanization:
+    return None
+  return "Romanized transcript (for pacing):\n" + "\n".join(romanization)
+
+
+def _generated_text(value: object, cap: int = MAX_PROFILE_FIELD_CHARS) -> str:
+  """Collapses model-written text to one line, cut to `cap` characters.
+
+  Unlike a user's request, model output is trimmed, not rejected: a long field
+  must not fail a voiceover that is otherwise ready to synthesise.
+  """
+  return " ".join(str(value or "").split())[:cap].strip()
+
+
+def _profile_field(
+  pick: dict[str, str],
+  field: str,
+  legacy_examples: dict[str, str],
+  default: str,
+  cap: int = MAX_PROFILE_FIELD_CHARS,
+) -> str:
+  """Renders one free-text VoiceProfile field for the TTS prompt.
+
+  A value that is one of the reference-palette keys (a profile from before the
+  fields became free text) expands to its sentence. A blank value falls back
+  to `default` with a warning.
+  """
+  text = _generated_text(pick.get(field), cap)
+  if text in legacy_examples:
+    return legacy_examples[text]
+  if not text:
+    logger.warning(f"Voice profile has no {field}; using the default.")
+    return default
+  return text
+
+
 def _assemble_voice_instructions(pick: dict[str, str]) -> str:
-  """Renders the voice_instructions string from a curated-list pick.
+  """Renders the voice_instructions string from a voice profile.
+
+  Renders only the profile. The user's wishes for the voice reach it through
+  the storyboard's `narrative_direction` and the `voice_profile_generator`,
+  which writes them into the profile's fields. Nothing is layered on top here.
 
   Args:
-    pick: Mapping with keys `audio_profile`, `voice_style`, `pace`, each
-      pointing to a key in the corresponding curated dict.
-
-  Raises:
-    ValueError: If any pick value is missing or is not a key in the
-      corresponding curated dict.
+    pick: Mapping with the profile's free-text `audio_profile`, `voice_style`,
+      `pace`, `accent` and `context`. Each is collapsed to one line and cut to
+      MAX_PROFILE_FIELD_CHARS (MAX_PROFILE_CONTEXT_CHARS for `context`). A
+      blank field falls back to a neutral default, and a reference-palette key
+      expands to its sentence.
   """
-  audio_profile_key = pick.get("audio_profile")
-  voice_style_key = pick.get("voice_style")
-  pace_key = pick.get("pace")
+  audio_profile = _profile_field(
+    pick, "audio_profile", AUDIO_PROFILE_EXAMPLES, DEFAULT_AUDIO_PROFILE
+  )
+  voice_style = _profile_field(
+    pick, "voice_style", VOICE_STYLE_EXAMPLES, DEFAULT_VOICE_STYLE
+  )
+  pace = _profile_field(pick, "pace", PACE_EXAMPLES, DEFAULT_PACE)
+  accent = _generated_text(pick.get("accent")).rstrip(".").strip()
+  accent = accent or DEFAULT_ACCENT
+  context = _profile_field(
+    pick, "context", {}, DEFAULT_CONTEXT, MAX_PROFILE_CONTEXT_CHARS
+  )
 
-  if audio_profile_key not in AUDIO_PROFILES:
-    raise ValueError(
-      f"Unknown audio_profile pick: {audio_profile_key!r}. Expected one of {sorted(AUDIO_PROFILES)}."  # noqa: E501
-    )
-  if voice_style_key not in VOICE_STYLES:
-    raise ValueError(
-      f"Unknown voice_style pick: {voice_style_key!r}. Expected one of {sorted(VOICE_STYLES)}."  # noqa: E501
-    )
-  if pace_key not in PACE_OPTIONS:
-    raise ValueError(
-      f"Unknown pace pick: {pace_key!r}. Expected one of {sorted(PACE_OPTIONS)}."  # noqa: E501
-    )
+  return f"""
+Read the following transcript based on the audio profile and director's note.
 
-  return f"Read the following transcript based on the audio profile and director's note.\n\n# Audio Profile\n{AUDIO_PROFILES[audio_profile_key]}\n\n# Director's note\nStyle: {VOICE_STYLES[voice_style_key]}\nPace: {PACE_OPTIONS[pace_key]}\nAccent: a natural native accent for the narration language.\n\n## Context: Premium voice. High-impact delivery. Starts with a captivating, high-energy hook to immediately spark attention, maintaining a strong, consistent volume. Ends with a sharp, punchy finish that leaves the listener wanting more. Tone is polished, persuasive, and inviting.\n\n## Delivery rules: A blank line between lines marks a natural breath -- take it, don't rush into the next line. A trailing \"...\" is you trailing off into silence, not a word to pronounce. Fully articulate every word, including the very last word of the transcript: let its final consonant or vowel finish naturally before the recording ends, never clipped or cut short.\n\n## Transcript:"  # noqa: E501
+# Audio Profile\n{audio_profile}
+# Director's note
+Style: {voice_style}
+Pace: {pace}
+Accent: {accent}.
+## Context: {context}
+## Delivery rules: A blank line between lines marks a natural breath -- take it, don't rush into the next line. A trailing \"...\" is you trailing off into silence, not a word to pronounce. Fully articulate every word, including the very last word of the transcript: let its final consonant or vowel finish naturally before the recording ends, never clipped or cut short.
+
+## Transcript:"""  # noqa: E501
 
 
 def _resolve_voice_name(pick: dict[str, str]) -> str:
   """Resolves the picked prebuilt voice name, falling back to the default.
 
-  The picker is asked to choose a `voice_name` from `VOICE_CONFIG`, but the
+  The generator is asked to choose a `voice_name` from `VOICE_CONFIG`, but the
   field may be missing or name a voice outside the catalog. In either case we
   fall back to `DEFAULT_VOICE_NAME` ("Kore") so synthesis always has a voice.
   """
@@ -810,29 +831,36 @@ async def generate_voice_profile(
   ass_content: str,
   context: str | None = None,
 ) -> VoiceProfile:
-  """Picks a voice persona for the script and returns the casting decision.
+  """Designs a voice for the script and returns the casting decision.
 
-  Uses the `voice_profile_picker` text agent to choose one Audio Profile,
-  one Voice Style, one Pace, and one prebuilt voice from the curated lists.
-  The returned `VoiceProfile` carries those curated keys; the prebuilt
-  `voice_name` is resolved against the catalog (defaulting to "Kore").
+  Uses the `voice_profile_generator` text agent to write a free-text audio
+  profile, voice style, pace, accent and context, and to pick one prebuilt
+  voice. The
+  closed lists it once chose from are now only a reference palette in its
+  prompt. The returned `VoiceProfile` carries the written text as-is (it is
+  cleaned when the TTS instructions are assembled); the prebuilt `voice_name`
+  is resolved against the catalog (defaulting to "Kore").
 
   Args:
     ass_content: Raw ASS narration the voice should suit.
-    context: Optional extra context (e.g. storyboard mood/tone or the user
-      prompt) so the casting reflects the broader video, not just the script.
+    context: Optional extra context (e.g. the storyboard JSON with its
+      `narrative_direction`, the user prompt, or the romanized transcript) so
+      the casting reflects the user's request and the broader video, not just
+      the script.
   """
-  agent = AgentFactory.create_text_agent(agent_name="voice_profile_picker")
+  agent = AgentFactory.create_text_agent(agent_name="voice_profile_generator")
   contents = [f"ASS content:\n{ass_content}"]
   if context:
     contents.append(f"Additional context:\n{context}")
   pick = await agent.generate_json_content_async(contents=contents)
-  logger.info(f"Voice profile pick: {pick}")
+  logger.info(f"Voice profile: {pick}")
   return VoiceProfile(
-    audio_profile=pick.get("audio_profile", ""),
-    voice_style=pick.get("voice_style", ""),
-    pace=pick.get("pace", ""),
+    audio_profile=str(pick.get("audio_profile") or "").strip(),
+    voice_style=str(pick.get("voice_style") or "").strip(),
+    pace=str(pick.get("pace") or "").strip(),
     voice_name=_resolve_voice_name(pick),
+    accent=str(pick.get("accent") or "").strip(),
+    context=str(pick.get("context") or "").strip(),
   )
 
 
@@ -941,9 +969,9 @@ async def generate_voiceover_service(
   Args:
       ass_content: Raw ASS subtitle content with dialogue lines.
       bucket_name: GCS bucket to upload the stitched voiceover into.
-      voice_profile: Optional pre-chosen casting selection (typically from
+      voice_profile: Optional pre-chosen casting (typically from
           `generate_narrative`, which has the video/storyboard context). When
-          omitted, a profile is picked here from `ass_content` alone.
+          omitted, a profile is generated here from `ass_content` alone.
       romanization: Optional romanized transcript, one lowercase-ASCII entry
           per ASS Dialogue line (from generate_narrative). Required in
           practice for non-Latin-script narration -- without it, alignment
@@ -958,8 +986,11 @@ async def generate_voiceover_service(
 
   with tempfile.TemporaryDirectory() as temp_dir:
     if voice_profile is None:
-      voice_profile = await generate_voice_profile(ass_content)
+      voice_profile = await generate_voice_profile(
+        ass_content, context=pacing_context(romanization)
+      )
     pick = asdict(voice_profile)
+    voice_instructions = _assemble_voice_instructions(pick)
 
     def make_voice_agent(seed: int):
       return AgentFactory.create_native_audio_agent(
@@ -977,7 +1008,7 @@ async def generate_voiceover_service(
             "response_modalities": ["audio"],
             "seed": seed,
           },
-          "voice_instructions": _assemble_voice_instructions(pick),
+          "voice_instructions": voice_instructions,
         },
       )
 

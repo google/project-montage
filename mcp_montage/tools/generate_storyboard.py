@@ -18,12 +18,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from logging import Logger
-from typing import Annotated
+from typing import Annotated, Literal
 
 from google.genai import types
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 from schemas import ImageMetadata, Storyboard
+from schemas.duration import DurationPolicy
+from schemas.storyboard import TRANSITION_BUFFER_SECONDS
 from services.agents.factory import AgentFactory
 from services.agents.text_agent import GeminiAgent
 
@@ -68,17 +70,37 @@ class StoryBoardGenerationRequest:
       description="Optional preferred transition between scenes (e.g. 'fade', 'none', 'dissolve'). Leave empty to let the storyboard writer choose."  # noqa: E501
     ),
   ] = ""
+  video_model: Annotated[
+    Literal["veo", "omni"] | None,
+    Field(
+      description="The video model that will render the scenes: 'veo' (generate_videos; scenes of 4, 6 or 8 seconds, only 'fade' or 'none' transitions) or 'omni' (generate_videos_omni / generate_videos_with_references_omni; scenes of 3 to 10 seconds). Pass the model of the tool you will call next. Leave unset for the legacy 4, 6 or 8 second scenes."  # noqa: E501
+    ),
+  ] = None
 
   def __post_init__(self):
     """Validate and enforce constraints after initialization."""
     if self.duration_seconds > 60:
       self.duration_seconds = 60
 
+  def duration_policy(self) -> DurationPolicy:
+    """The scene-length rule for this request's video model.
+
+    Omni generates `transition_buffer_seconds` of extra footage for every
+    scene but the last, which leaves less room under its 10 s cap, unless the
+    user asked for hard cuts ("none"). The writer normally picks the
+    transition itself, so a buffer is assumed unless "none" was requested.
+    """
+    buffer = 0.0
+    if self.video_model == "omni" and self.transition.strip().lower() != "none":
+      buffer = TRANSITION_BUFFER_SECONDS
+    return DurationPolicy(self.video_model, buffer)
+
   def to_contents(self) -> types.ContentUnionDict:
     """Converts the request object into a formatted string for the LLM."""
     prompt_parts: types.ContentUnionDict = [
       f"**User Context:** {self.user_context}",
       f"**Target Duration:** {self.duration_seconds} seconds",
+      f"**Allowed Scene Durations:** {self.duration_policy().describe()}",
     ]
 
     if self.transition:
@@ -100,6 +122,17 @@ class StoryBoardGenerationRequest:
     return prompt_parts
 
 
+def build_storyboard(
+  storyboard_json: dict, request: StoryBoardGenerationRequest
+) -> Storyboard:
+  """Parses the writer's JSON and fits it to the request's video model."""
+  return Storyboard.from_dict(
+    storyboard_json,
+    video_model=request.video_model,
+    target_duration=request.duration_seconds,
+  )
+
+
 def register_generate_storyboard_tool(
   mcp: FastMCP, logger: Logger, bucket_name: str
 ) -> None:
@@ -116,9 +149,10 @@ def register_generate_storyboard_tool(
       request: A StoryBoardGenerationByTextRequest object containing:
         - user_context: User-provided information related to the video. This also includes previously generated storyboard for editing.
         - duration_seconds: The total desired running time for the final video. Maximum is 60 seconds.
+        - video_model: 'veo' or 'omni', the model of the video tool you will call next. It sets the scene lengths (veo: 4, 6 or 8 seconds; omni: 3 to 10). Leave unset for the legacy 4, 6 or 8 seconds.
 
     Returns:
-      A Storyboard object with the global style and an ordered list of scenes.
+      A Storyboard object with the global style and an ordered list of scenes. Scene durations are already fitted to `video_model` and to the requested total, `total_duration` is their sum, and `warnings` lists any adjustment made.
     """  # noqa: E501
 
     logger.info("Invoking generate_storyboard_by_text tool.")
@@ -129,7 +163,7 @@ def register_generate_storyboard_tool(
     storyboard_json = await storyboard_writer_agent.generate_json_content_async(
       contents=request.to_contents()
     )
-    storyboard = Storyboard.from_dict(storyboard_json)
+    storyboard = build_storyboard(storyboard_json, request)
 
     logger.info(f"Done generating storyboard: {storyboard}")
 
@@ -148,9 +182,10 @@ def register_generate_storyboard_tool(
         - duration_seconds: The total desired running time for the final video. Maximum is 60 seconds.
         - source_images: List of user-provided images (scene backgrounds, locations, etc.).
         - asset_images: List of assets images.
+        - video_model: 'veo' or 'omni', the model of the video tool you will call next. It sets the scene lengths (veo: 4, 6 or 8 seconds; omni: 3 to 10). Leave unset for the legacy 4, 6 or 8 seconds.
 
     Returns:
-      A Storyboard object with the global style and an ordered list of scenes.
+      A Storyboard object with the global style and an ordered list of scenes. Scene durations are already fitted to `video_model` and to the requested total, `total_duration` is their sum, and `warnings` lists any adjustment made.
     """  # noqa: E501
 
     logger.info("Invoking generate_storyboard_by_image tool.")
@@ -161,7 +196,7 @@ def register_generate_storyboard_tool(
     storyboard_json = await storyboard_writer_agent.generate_json_content_async(
       contents=request.to_contents()
     )
-    storyboard = Storyboard.from_dict(storyboard_json)
+    storyboard = build_storyboard(storyboard_json, request)
 
     logger.info(f"Done generating storyboard: {storyboard}")
 

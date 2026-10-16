@@ -33,6 +33,7 @@ from services.agents.text_agent import GeminiAgent
 from services.speech_service import (
   _clean_ass_dialogue_text,
   generate_voice_profile,
+  pacing_context,
 )
 
 logger = log.get_logger()
@@ -448,7 +449,12 @@ async def generate_narrative(
   storyboard: str | None = None,
   domain_constraints: str = "",
 ) -> Narrative:
-  """Generate a narration script for a video in ASS and readable formats."""
+  """Generate a narration script for a video in ASS and readable formats.
+
+  When `storyboard` carries a `narrative_direction`, the narrative writer
+  follows it for the narration's language, voice and tone, and the voice
+  generator reads it too when casting the voice.
+  """
   logger.info(f"Generating narration for video: {video_gcs_uri}")
 
   # Use Gemini to generate ASS content
@@ -485,10 +491,17 @@ async def generate_narrative(
   # Cast the voice here, where the storyboard and user prompt give richer
   # context than the bare ASS the voiceover step would otherwise see. The
   # romanized transcript rides along so the pace heuristic can budget on it.
-  voice_context_parts = [part for part in (storyboard, prompt) if part]
-  voice_context_parts.append(
-    "Romanized transcript (for pacing):\n" + "\n".join(romanization)
-  )
+  # The storyboard's `narrative_direction` is the user's request for how the
+  # voice sounds, so it must reach the generator, labelled.
+  voice_context_parts = [
+    part
+    for part in (
+      f"Storyboard JSON:\n{storyboard}" if storyboard else None,
+      f"User prompt:\n{prompt}" if prompt else None,
+      pacing_context(romanization),
+    )
+    if part
+  ]
   voice_profile = await generate_voice_profile(
     ass_content,
     context="\n\n".join(voice_context_parts),
